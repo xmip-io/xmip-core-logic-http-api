@@ -3,7 +3,7 @@ name = "xmip-core-logic-http-api"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-logic-http-api"
+repository = "https://github.com/xmip-io/xmip-core-logic-http-api"
 description = "HTTP API logic technology: a method and path become a named operation with JSON arguments, and a result or fault becomes a status and body again; an OpenAPI document names the operations. A xmip-core-logic technology."
 publish.workspace = true
 
