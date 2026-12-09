@@ -122,10 +122,20 @@ fn split_query(target: &str) -> (&str, Vec<Header>) {
     (path, parameters)
 }
 
+/// `template` with each parameter's `{name}` replaced by its value, one
+/// parameter after another; the placeholder is written into one buffer
+/// kept across them, and a path is written again only where it holds it.
 fn fill(template: &str, parameters: &[Header]) -> String {
     let mut path = template.to_string();
+    let mut placeholder = String::new();
     for parameter in parameters {
-        path = path.replace(&format!("{{{}}}", parameter.name), &parameter.value);
+        placeholder.clear();
+        placeholder.push('{');
+        placeholder.push_str(&parameter.name);
+        placeholder.push('}');
+        if path.contains(placeholder.as_str()) {
+            path = path.replace(placeholder.as_str(), &parameter.value);
+        }
     }
     path
 }
