@@ -29,6 +29,7 @@ pub struct Route {
 }
 
 /// The HTTP API technology, bare or bound to an `OpenAPI` document.
+#[derive(Debug)]
 pub struct HttpApi {
     service: String,
     routes: Vec<Route>,
@@ -91,20 +92,21 @@ impl Default for HttpApi {
 
 /// Match `path` against `template`, yielding each `{name}` as a parameter.
 fn bind(template: &str, path: &str) -> Option<Vec<Header>> {
-    let wanted: Vec<&str> = template.trim_matches('/').split('/').collect();
-    let actual: Vec<&str> = path.trim_matches('/').split('/').collect();
-    if wanted.len() != actual.len() {
-        return None;
-    }
+    let mut wanted = template.trim_matches('/').split('/');
+    let mut actual = path.trim_matches('/').split('/');
     let mut parameters = Vec::new();
-    for (segment, value) in wanted.iter().zip(actual) {
-        match segment.strip_circumfix('{', '}') {
-            Some(name) => parameters.push(Header::new(name, value)),
-            None if *segment == value => {}
-            None => return None,
+    loop {
+        match (wanted.next(), actual.next()) {
+            (None, None) => return Some(parameters),
+            (Some(segment), Some(value)) => match segment.strip_circumfix('{', '}') {
+                Some(name) => parameters.push(Header::new(name, value)),
+                None if segment == value => {}
+                None => return None,
+            },
+            // One has more segments than the other.
+            _ => return None,
         }
     }
-    Some(parameters)
 }
 
 fn split_query(target: &str) -> (&str, Vec<Header>) {
@@ -120,10 +122,20 @@ fn split_query(target: &str) -> (&str, Vec<Header>) {
     (path, parameters)
 }
 
+/// `template` with each parameter's `{name}` replaced by its value, one
+/// parameter after another; the placeholder is written into one buffer
+/// kept across them, and a path is written again only where it holds it.
 fn fill(template: &str, parameters: &[Header]) -> String {
     let mut path = template.to_string();
+    let mut placeholder = String::new();
     for parameter in parameters {
-        path = path.replace(&format!("{{{}}}", parameter.name), &parameter.value);
+        placeholder.clear();
+        placeholder.push('{');
+        placeholder.push_str(&parameter.name);
+        placeholder.push('}');
+        if path.contains(placeholder.as_str()) {
+            path = path.replace(placeholder.as_str(), &parameter.value);
+        }
     }
     path
 }
@@ -241,14 +253,9 @@ impl Logic for HttpApi {
         if (200..300).contains(&status) {
             return Ok(Outcome::Result(reply.body.clone()));
         }
-        let message = std::str::from_utf8(reply.body.load()?)
+        let message = serde_json::from_slice::<Value>(reply.body.load()?)
             .ok()
-            .and_then(|text| serde_json::from_str::<Value>(text).ok())
-            .and_then(|json| {
-                json.get("message")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
+            .and_then(|json| Some(json.get("message")?.as_str()?.to_string()))
             .unwrap_or_else(|| format!("HTTP {status}"));
         Ok(Outcome::Fault(Fault {
             code: status.to_string(),
@@ -275,9 +282,14 @@ mod tests {
       "/orders":{"post":{"operationId":"placeOrder"}},
       "/orders/{id}":{"get":{"operationId":"getOrder"},"delete":{"operationId":"cancelOrder"}}}}"#;
 
+    const BOUND: &str = "the OpenAPI document should bind";
+    const INVOKED: &str = "an arrival should name its operation";
+    const REPLIED: &str = "an outcome should be written back";
+    const ANSWERED: &str = "an answer should be read";
+
     #[test]
     fn a_bound_api_names_operations_and_binds_path_and_query() {
-        let api = HttpApi::with_openapi(OPENAPI).expect("openapi");
+        let api = HttpApi::with_openapi(OPENAPI).expect(BOUND);
         assert_eq!(api.routes().len(), 3);
         let body = json("{}");
         let arrival = Arrival {
@@ -286,7 +298,7 @@ mod tests {
             headers: &[],
             body: &body,
         };
-        let invocation = api.invocation(&arrival).expect("invocation");
+        let invocation = api.invocation(&arrival).expect(INVOKED);
         assert_eq!(
             invocation.operation,
             OperationName::new("Orders", "getOrder")
@@ -315,7 +327,7 @@ mod tests {
             headers: &[],
             body: &body,
         };
-        let invocation = HttpApi::new().invocation(&arrival).expect("invocation");
+        let invocation = HttpApi::new().invocation(&arrival).expect(INVOKED);
         assert_eq!(invocation.operation.name, "POST /orders");
         assert_eq!(invocation.arguments.load(), body.load());
     }
@@ -331,7 +343,7 @@ mod tests {
         };
         let ok = api
             .reply(&invocation, &Outcome::Result(json(r#"{"id":42}"#)))
-            .expect("reply");
+            .expect(REPLIED);
         assert!(ok.headers.contains(&Header::new(":status", "200")));
         let refused = api
             .reply(
@@ -341,25 +353,28 @@ mod tests {
                     message: "no such order".into(),
                 }),
             )
-            .expect("reply");
+            .expect(REPLIED);
         assert!(refused.headers.contains(&Header::new(":status", "404")));
-        assert!(
-            std::str::from_utf8(refused.body.load().expect("held"))
-                .expect("json")
-                .contains("no such order")
-        );
+        let body = refused
+            .body
+            .load()
+            .expect("a Stream in memory should be held");
+        let problem = std::str::from_utf8(body).expect("the problem body should be text");
+        assert!(problem.contains("no such order"));
     }
 
     #[test]
     fn a_request_fills_the_template_and_an_outcome_reads_the_status() {
-        let api = HttpApi::with_openapi(OPENAPI).expect("openapi");
+        let api = HttpApi::with_openapi(OPENAPI).expect(BOUND);
         let invocation = Invocation {
             operation: OperationName::new("Orders", "cancelOrder"),
             arguments: json(""),
             parameters: vec![Header::new("id", "42")],
             contract: None,
         };
-        let request = api.request(&invocation).expect("request");
+        let request = api
+            .request(&invocation)
+            .expect("a declared operation should be written as a request");
         assert_eq!(
             (request.method.as_str(), request.target.as_str()),
             ("DELETE", "/orders/42")
@@ -370,7 +385,7 @@ mod tests {
             body: json(""),
         };
         assert_matches!(
-            api.outcome(&invocation, &gone).expect("outcome"),
+            api.outcome(&invocation, &gone).expect(ANSWERED),
             Outcome::Result(_)
         );
         let missing = Reply {
@@ -378,7 +393,7 @@ mod tests {
             headers: vec![Header::new(":status", "404")],
             body: json(r#"{"message":"no such order"}"#),
         };
-        match api.outcome(&invocation, &missing).expect("outcome") {
+        match api.outcome(&invocation, &missing).expect(ANSWERED) {
             Outcome::Fault(fault) => assert_eq!(
                 fault,
                 Fault {
