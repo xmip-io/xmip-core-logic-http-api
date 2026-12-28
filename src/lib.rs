@@ -6,12 +6,15 @@
 //! path and query values are parameters. An `OpenAPI` document, when one is
 //! bound, gives each method-and-path its `operationId` and the service its
 //! title, and a path template such as `/orders/{id}` yields `id` as a
-//! parameter. Without one, the operation is named by what arrived:
+//! parameter. A parameter holds its value: percent-decoded as it is bound,
+//! encoded as a request's path is filled with it, so a value names one
+//! segment of the path and never another resource. Without one, the operation is named by what arrived:
 //! `GET /orders/42`. A result goes back as `200` with its body; a fault as its
 //! status with a JSON body naming it. This is what retired `xmip-core-webapi`
 //! (ADR-0014 amendment 2026-08-26): the web API is this technology over the
 //! `http` transport.
 
+use codec::percent;
 use contract::ContractId;
 use logic::{
     Arrival, Fault, Header, Invocation, Logic, LogicError, OperationName, Outcome, Reply, Request,
@@ -90,7 +93,8 @@ impl Default for HttpApi {
     }
 }
 
-/// Match `path` against `template`, yielding each `{name}` as a parameter.
+/// Match `path` against `template`, yielding each `{name}` as a parameter,
+/// its value percent-decoded.
 fn bind(template: &str, path: &str) -> Option<Vec<Header>> {
     let mut wanted = template.trim_matches('/').split('/');
     let mut actual = path.trim_matches('/').split('/');
@@ -99,7 +103,7 @@ fn bind(template: &str, path: &str) -> Option<Vec<Header>> {
         match (wanted.next(), actual.next()) {
             (None, None) => return Some(parameters),
             (Some(segment), Some(value)) => match segment.strip_circumfix('{', '}') {
-                Some(name) => parameters.push(Header::new(name, value)),
+                Some(name) => parameters.push(Header::new(name, percent::decode(value))),
                 None if segment == value => {}
                 None => return None,
             },
@@ -111,21 +115,22 @@ fn bind(template: &str, path: &str) -> Option<Vec<Header>> {
 
 fn split_query(target: &str) -> (&str, Vec<Header>) {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let parameters = query
-        .split('&')
-        .filter(|pair| !pair.is_empty())
-        .map(|pair| {
-            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-            Header::new(name, value)
-        })
+    let parameters = percent::decode_pairs(query)
+        .into_iter()
+        .map(|(name, value)| Header::new(name, value))
         .collect();
     (path, parameters)
 }
 
-/// `template` with each parameter's `{name}` replaced by its value, one
-/// parameter after another; the placeholder is written into one buffer
-/// kept across them, and a path is written again only where it holds it.
-fn fill(template: &str, parameters: &[Header]) -> String {
+/// `template` with each parameter's `{name}` replaced by its value,
+/// percent-encoded as one path segment, one parameter after another; the
+/// placeholder is written into one buffer kept across them, and a path is
+/// written again only where it holds it.
+///
+/// # Errors
+/// A value that makes a segment `.` or `..`, which no encoding keeps from
+/// naming another resource.
+fn fill(template: &str, parameters: &[Header]) -> Result<String, LogicError> {
     let mut path = template.to_string();
     let mut placeholder = String::new();
     for parameter in parameters {
@@ -134,10 +139,17 @@ fn fill(template: &str, parameters: &[Header]) -> String {
         placeholder.push_str(&parameter.name);
         placeholder.push('}');
         if path.contains(placeholder.as_str()) {
-            path = path.replace(placeholder.as_str(), &parameter.value);
+            let value = percent::encode(&parameter.value, false);
+            path = path.replace(placeholder.as_str(), &value);
         }
     }
-    path
+    if percent::climbs(&path) {
+        return Err(LogicError::new(format!(
+            "{path} is not the path {template} names: a parameter is '.' or '..', which \
+             names another resource"
+        )));
+    }
+    Ok(path)
 }
 
 fn status_of(headers: &[Header]) -> Option<u16> {
@@ -219,7 +231,7 @@ impl Logic for HttpApi {
         {
             Some(route) => (
                 route.method.clone(),
-                fill(&route.template, &invocation.parameters),
+                fill(&route.template, &invocation.parameters)?,
             ),
             None => invocation
                 .operation
@@ -316,6 +328,39 @@ mod tests {
             body: &body,
         };
         assert!(api.invocation(&unknown).is_err());
+    }
+
+    /// A value arrived in a path or a query names one segment of the path it
+    /// fills, whatever it holds: open problem 348.
+    #[test]
+    fn a_value_fills_one_segment_of_the_path_and_never_climbs_out_of_it() {
+        let api = HttpApi::with_openapi(OPENAPI).expect(BOUND);
+        let body = json("");
+        let filled = |target: &str| {
+            let arrival = Arrival {
+                target,
+                method: "GET",
+                headers: &[],
+                body: &body,
+            };
+            let invocation = api.invocation(&arrival).expect(INVOKED);
+            api.request(&invocation).map(|request| request.target)
+        };
+        for (arrived, called) in [
+            ("/orders/a%20b", "/orders/a%20b"),
+            ("/orders/..%2F..%2Fadmin", "/orders/..%2F..%2Fadmin"),
+            ("/orders/1%3Fall=1%23", "/orders/1%3Fall%3D1%23"),
+            ("/orders/%7Bx%7D?x=/admin", "/orders/%7Bx%7D"),
+        ] {
+            assert_eq!(filled(arrived).expect(arrived), called);
+        }
+        for climbing in ["/orders/..", "/orders/%2E%2e", "/orders/."] {
+            let refused = filled(climbing).expect_err(climbing);
+            assert!(
+                refused.to_string().contains("another resource"),
+                "{refused}"
+            );
+        }
     }
 
     #[test]

@@ -19,6 +19,9 @@ contract = { workspace = true }
 # The description an API is bound to is read by the contract that holds it
 # (ADR-0044); this technology takes the operations it declares from there.
 openapi = { workspace = true }
+# A parameter is percent-decoded and encoded by the estate's one codec
+# (codec::percent).
+codec = { workspace = true }
 
 # A fault body is JSON.
 serde_json = "1"
