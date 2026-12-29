@@ -198,8 +198,8 @@ impl Logic for HttpApi {
                 headers: vec![
                     Header::new(":status", "200"),
                     Header::new(
-                        "Content-Type",
-                        result.media_type().unwrap_or("application/json"),
+                        codec::header::CONTENT_TYPE,
+                        result.media_type().unwrap_or(codec::mime::JSON),
                     ),
                 ],
                 body: result.clone(),
@@ -211,12 +211,12 @@ impl Logic for HttpApi {
                     trailers: Vec::new(),
                     headers: vec![
                         Header::new(":status", status.to_string()),
-                        Header::new("Content-Type", "application/problem+json"),
+                        Header::new(codec::header::CONTENT_TYPE, codec::mime::PROBLEM_JSON),
                     ],
                     body: Stream::new(
                         id,
                         body.to_string().into_bytes(),
-                        Some("application/problem+json".into()),
+                        Some(codec::mime::PROBLEM_JSON.into()),
                     ),
                 }
             }
@@ -249,11 +249,11 @@ impl Logic for HttpApi {
             target,
             method,
             headers: vec![Header::new(
-                "Content-Type",
+                codec::header::CONTENT_TYPE,
                 invocation
                     .arguments
                     .media_type()
-                    .unwrap_or("application/json"),
+                    .unwrap_or(codec::mime::JSON),
             )],
             body: invocation.arguments.clone(),
         })
@@ -286,7 +286,7 @@ mod tests {
         Stream::new(
             StreamId::new(1),
             text.as_bytes().to_vec(),
-            Some("application/json".to_string()),
+            Some(codec::mime::JSON.into()),
         )
     }
 
