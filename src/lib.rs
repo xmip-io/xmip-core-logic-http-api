@@ -21,7 +21,7 @@ use logic::{
 };
 use openapi::description::Description;
 use serde_json::Value;
-use stream::Stream;
+use stream::XmipStream;
 
 /// One operation an `OpenAPI` document declares.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -213,7 +213,7 @@ impl Logic for HttpApi {
                         Header::new(":status", status.to_string()),
                         Header::new(codec::header::CONTENT_TYPE, codec::mime::PROBLEM_JSON),
                     ],
-                    body: Stream::new(
+                    body: XmipStream::new(
                         id,
                         body.to_string().into_bytes(),
                         Some(codec::mime::PROBLEM_JSON.into()),
@@ -280,11 +280,11 @@ impl Logic for HttpApi {
 mod tests {
     use super::*;
     use std::assert_matches;
-    use xcore::StreamId;
+    use xcore::XmipStreamId;
 
-    fn json(text: &str) -> Stream {
-        Stream::new(
-            StreamId::new(1),
+    fn json(text: &str) -> XmipStream {
+        XmipStream::new(
+            XmipStreamId::new(1),
             text.as_bytes().to_vec(),
             Some(codec::mime::JSON.into()),
         )
