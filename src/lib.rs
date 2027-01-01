@@ -21,7 +21,8 @@ use logic::{
 };
 use openapi::description::Description;
 use serde_json::Value;
-use stream::XmipStream;
+use stream::{BaseStream, XmipStream};
+use xcore::XmipStreamId;
 
 /// One operation an `OpenAPI` document declares.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,14 +185,13 @@ impl Logic for HttpApi {
         };
         Ok(Invocation {
             operation,
-            arguments: arrival.body.clone(),
+            arguments: XmipStream::of(arrival.id, None, arrival.body.clone()),
             parameters,
             contract: Some(ContractId("json-schema".to_string())),
         })
     }
 
-    fn reply(&self, invocation: &Invocation, outcome: &Outcome) -> Result<Reply, LogicError> {
-        let id = invocation.arguments.id();
+    fn reply(&self, _invocation: &Invocation, outcome: &Outcome) -> Result<Reply, LogicError> {
         Ok(match outcome {
             Outcome::Result(result) => Reply {
                 trailers: Vec::new(),
@@ -202,7 +202,7 @@ impl Logic for HttpApi {
                         result.media_type().unwrap_or(codec::mime::JSON),
                     ),
                 ],
-                body: result.clone(),
+                body: result.base().clone(),
             },
             Outcome::Fault(fault) => {
                 let status = fault.code.parse::<u16>().unwrap_or(500);
@@ -213,8 +213,7 @@ impl Logic for HttpApi {
                         Header::new(":status", status.to_string()),
                         Header::new(codec::header::CONTENT_TYPE, codec::mime::PROBLEM_JSON),
                     ],
-                    body: XmipStream::new(
-                        id,
+                    body: BaseStream::new(
                         body.to_string().into_bytes(),
                         Some(codec::mime::PROBLEM_JSON.into()),
                     ),
@@ -255,15 +254,24 @@ impl Logic for HttpApi {
                     .media_type()
                     .unwrap_or(codec::mime::JSON),
             )],
-            body: invocation.arguments.clone(),
+            body: invocation.arguments.base().clone(),
         })
     }
 
-    fn outcome(&self, _invocation: &Invocation, reply: &Reply) -> Result<Outcome, LogicError> {
+    fn outcome(
+        &self,
+        _invocation: &Invocation,
+        reply: &Reply,
+        id: XmipStreamId,
+    ) -> Result<Outcome, LogicError> {
         let status =
             status_of(&reply.headers).ok_or_else(|| LogicError::new("the reply has no :status"))?;
         if (200..300).contains(&status) {
-            return Ok(Outcome::Result(reply.body.clone()));
+            return Ok(Outcome::Result(XmipStream::of(
+                id,
+                None,
+                reply.body.clone(),
+            )));
         }
         let message = serde_json::from_slice::<Value>(reply.body.load()?)
             .ok()
@@ -280,14 +288,15 @@ impl Logic for HttpApi {
 mod tests {
     use super::*;
     use std::assert_matches;
-    use xcore::XmipStreamId;
+
+    const ID: XmipStreamId = XmipStreamId::new(1);
+
+    fn base(text: &str) -> BaseStream {
+        BaseStream::new(text.as_bytes().to_vec(), Some(codec::mime::JSON.into()))
+    }
 
     fn json(text: &str) -> XmipStream {
-        XmipStream::new(
-            XmipStreamId::new(1),
-            text.as_bytes().to_vec(),
-            Some(codec::mime::JSON.into()),
-        )
+        XmipStream::of(ID, None, base(text))
     }
 
     const OPENAPI: &str = r#"{"openapi":"3.1.0","info":{"title":"Orders"},"paths":{
@@ -303,8 +312,9 @@ mod tests {
     fn a_bound_api_names_operations_and_binds_path_and_query() {
         let api = HttpApi::with_openapi(OPENAPI).expect(BOUND);
         assert_eq!(api.routes().len(), 3);
-        let body = json("{}");
+        let body = base("{}");
         let arrival = Arrival {
+            id: ID,
             target: "/orders/42?expand=lines",
             method: "get",
             headers: &[],
@@ -322,6 +332,7 @@ mod tests {
                 .contains(&Header::new("expand", "lines"))
         );
         let unknown = Arrival {
+            id: ID,
             target: "/customers",
             method: "GET",
             headers: &[],
@@ -335,9 +346,10 @@ mod tests {
     #[test]
     fn a_value_fills_one_segment_of_the_path_and_never_climbs_out_of_it() {
         let api = HttpApi::with_openapi(OPENAPI).expect(BOUND);
-        let body = json("");
+        let body = base("");
         let filled = |target: &str| {
             let arrival = Arrival {
+                id: ID,
                 target,
                 method: "GET",
                 headers: &[],
@@ -365,8 +377,9 @@ mod tests {
 
     #[test]
     fn a_bare_api_names_operations_by_what_arrived() {
-        let body = json(r#"{"sku":"X"}"#);
+        let body = base(r#"{"sku":"X"}"#);
         let arrival = Arrival {
+            id: ID,
             target: "/orders",
             method: "post",
             headers: &[],
@@ -427,18 +440,18 @@ mod tests {
         let gone = Reply {
             trailers: Vec::new(),
             headers: vec![Header::new(":status", "204")],
-            body: json(""),
+            body: base(""),
         };
         assert_matches!(
-            api.outcome(&invocation, &gone).expect(ANSWERED),
+            api.outcome(&invocation, &gone, ID).expect(ANSWERED),
             Outcome::Result(_)
         );
         let missing = Reply {
             trailers: Vec::new(),
             headers: vec![Header::new(":status", "404")],
-            body: json(r#"{"message":"no such order"}"#),
+            body: base(r#"{"message":"no such order"}"#),
         };
-        match api.outcome(&invocation, &missing).expect(ANSWERED) {
+        match api.outcome(&invocation, &missing, ID).expect(ANSWERED) {
             Outcome::Fault(fault) => assert_eq!(
                 fault,
                 Fault {
